@@ -23,6 +23,7 @@ although the examples on this page all use the JSON format.
 * [Pass string arguments to command](#pass-string-arguments-to-command)
 * [Receive Synology DSM notifications](#receive-synology-notifications)
 * [Incoming Azure Container Registry (ACR) webhook](#incoming-acr-webhook)
+* [Deploy trigger from a CI pipeline (token header + curl)](#deploy-trigger-from-a-ci-pipeline-token-header--curl)
 
 ## Printing the Raw Webhook Payload to Standard Output
 
@@ -794,3 +795,182 @@ Here is an example of a working docker webhook container used to handle the webh
   }
 ]
 ```
+
+## Deploy trigger from a CI pipeline (token header + curl)
+
+A common pattern is a CI/CD pipeline (for example Google Cloud Build, GitHub Actions or GitLab CI) that calls webhook after a build. The pipeline sends a shared token and the version to deploy in request headers; no request body is needed.
+
+### Hook definition
+
+Save this as `hooks.json`. Start webhook with `-template` so the token is read from the environment rather than stored in the file:
+
+```json
+[
+  {
+    "id": "deploy",
+    "execute-command": "/opt/deploy/deploy.sh",
+    "command-working-directory": "/opt/deploy",
+    "http-methods": ["POST"],
+    "include-command-output-in-response": true,
+    "trigger-rule-mismatch-http-response-code": 403,
+    "pass-arguments-to-command": [
+      { "source": "header", "name": "X-Deploy-Sha" }
+    ],
+    "pass-environment-to-command": [
+      { "source": "header", "name": "X-Deploy-Sha", "envname": "DEPLOY_SHA" }
+    ],
+    "trigger-rule": {
+      "and": [
+        {
+          "match": {
+            "type": "value",
+            "value": "{{ getenv "WEBHOOK_TOKEN" | js }}",
+            "parameter": { "source": "header", "name": "X-Webhook-Token" }
+          }
+        },
+        {
+          "match": {
+            "type": "regex",
+            "regex": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+            "parameter": { "source": "header", "name": "X-Deploy-Sha" }
+          }
+        }
+      ]
+    }
+  }
+]
+```
+
+```bash
+WEBHOOK_TOKEN='a-long-random-token' webhook -hooks hooks.json -template -verbose
+```
+
+What each setting does:
+
+* The `value` match compares the `X-Webhook-Token` header against the token in constant time.
+* The `regex` match accepts only versions made of letters, digits, `.`, `_` and `-`, and a version cannot start with `-`. Any other value never reaches your script, for example one that the script would read as a command-line option.
+* `trigger-rule-mismatch-http-response-code: 403` makes a wrong token fail the request. **Without it, a wrong token still returns HTTP 200**, so `curl --fail` reports success even though nothing was deployed.
+* `include-command-output-in-response: true` makes the request wait for the script to finish. If the script fails, webhook returns HTTP 500 and the pipeline step fails as well. Leave it out if the deployment should run in the background and the request should return immediately.
+* `http-methods: ["POST"]` rejects all other methods with 405.
+
+The script receives the version twice: as its first argument and as `$DEPLOY_SHA`. Use whichever you prefer.
+
+### Deploy script
+
+```sh
+#!/bin/sh
+set -eu
+
+sha="${1:?missing version}"
+
+# Allow only one deployment at a time. A retried or concurrent request waits
+# here instead of starting a second deployment in parallel.
+exec 9>/tmp/deploy.lock
+flock 9
+
+echo "deploying $sha"
+# ... your deployment commands, e.g.:
+# docker pull "registry.example.com/app:$sha"
+# docker compose up -d
+```
+
+### Calling the hook
+
+```bash
+curl --fail --silent --show-error --retry 3 --retry-connrefused \
+  -X POST "$WEBHOOK_URL" \
+  -H "X-Webhook-Token: $WEBHOOK_TOKEN" \
+  -H "X-Deploy-Sha: $(cat /workspace/tag)"
+```
+
+Responses with the hook definition above:
+
+| Situation | HTTP status | `curl --fail` |
+| --- | --- | --- |
+| Token and version valid, script succeeded | 200 (body is the script output) | succeeds |
+| Wrong or missing token, or invalid version | 403 | fails (exit 22) |
+| Script exited with a non-zero status | 500 | fails |
+| Method other than POST | 405 | fails |
+| Unknown hook id | 404 | fails |
+
+#### Google Cloud Build
+
+In `cloudbuild.yaml`, write `$$` wherever the shell should see a literal `$`; a single `$` is treated as a Cloud Build substitution. Keep the token in Secret Manager rather than in a substitution variable:
+
+```yaml
+steps:
+  # ... build steps that write the image tag to /workspace/tag ...
+  - name: gcr.io/cloud-builders/curl
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        curl --fail --silent --show-error --retry 3 --retry-connrefused \
+          -X POST "$_WEBHOOK_URL" \
+          -H "X-Webhook-Token: $$WEBHOOK_TOKEN" \
+          -H "X-Deploy-Sha: $$(cat /workspace/tag)"
+    secretEnv: ["WEBHOOK_TOKEN"]
+
+availableSecrets:
+  secretManager:
+    - versionName: projects/$PROJECT_ID/secrets/webhook-token/versions/latest
+      env: WEBHOOK_TOKEN
+```
+
+#### About `--retry`
+
+`curl --retry` repeats the request after connection errors, timeouts and HTTP 5xx responses. With `include-command-output-in-response`, a failing script returns 500, so curl can run the deployment up to four times. There are two ways to handle this:
+
+* Make the script safe to run more than once. The lock above already stops runs from overlapping, and deploying the same version twice should be harmless.
+* Drop `--retry 3` and keep only `--retry-connrefused`. curl then retries only while the server is not accepting connections.
+
+### Variant: HMAC signature instead of a shared token
+
+A shared token is sent with every request, so anyone who can read a request can reuse the token. With an HMAC signature, the request carries only a signature computed from the secret and the request body. The version goes into a JSON body, and that body is signed:
+
+```json
+[
+  {
+    "id": "deploy",
+    "execute-command": "/opt/deploy/deploy.sh",
+    "command-working-directory": "/opt/deploy",
+    "http-methods": ["POST"],
+    "include-command-output-in-response": true,
+    "trigger-rule-mismatch-http-response-code": 403,
+    "pass-arguments-to-command": [
+      { "source": "payload", "name": "sha" }
+    ],
+    "trigger-rule": {
+      "and": [
+        {
+          "match": {
+            "type": "payload-hmac-sha256",
+            "secret": "{{ getenv "WEBHOOK_SECRET" | js }}",
+            "parameter": { "source": "header", "name": "X-Signature-256" }
+          }
+        },
+        {
+          "match": {
+            "type": "regex",
+            "regex": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+            "parameter": { "source": "payload", "name": "sha" }
+          }
+        }
+      ]
+    }
+  }
+]
+```
+
+```bash
+body="{\"sha\":\"$(cat /workspace/tag)\"}"
+sig=$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | awk '{print $NF}')
+
+curl --fail --silent --show-error --retry-connrefused \
+  -X POST "$WEBHOOK_URL" \
+  -H "Content-Type: application/json" \
+  -H "X-Signature-256: sha256=$sig" \
+  --data-binary "$body"
+```
+
+An invalid signature returns HTTP 500 ("Error occurred while evaluating hook rules.") rather than 403. `curl --fail` still fails the step. (`trigger-signature-soft-failures` does not change this here: it only applies to signature rules inside an `or` rule.)

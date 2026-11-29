@@ -1,6 +1,6 @@
 # What is webhook? ![build-status][badge]
 
- <img src="https://github.com/adnanh/webhook/raw/development/docs/logo/logo-128x128.png" alt="Webhook" align="left" />
+ <img src="docs/logo/logo-128x128.png" alt="Webhook" align="left" />
  
  [webhook][w] is a lightweight configurable tool written in Go, that allows you to easily create HTTP endpoints (hooks) on your server, which you can use to execute configured commands. You can also pass data from the HTTP request (such as headers, payload or query variables) to your commands. [webhook][w] also allows you to specify rules which have to be satisfied in order for the hook to be triggered.
 
@@ -44,21 +44,22 @@ Everything else is the responsibility of the command's author.
 ### Building from source
 Make sure you have [Go](https://go.dev/doc/install) 1.26 or newer installed (Go 1.27 is recommended; the module pins the `go1.27.4` toolchain and the `go` command will download it automatically if needed).
 
-Install the latest version directly:
+Clone this repository and build it:
 ```bash
-go install github.com/adnanh/webhook@latest
-```
-
-Or build from a checkout of this repository:
-```bash
-git clone https://github.com/adnanh/webhook.git
+git clone https://github.com/drsaluml/webhook.git
 cd webhook
 go build
 ```
 
+This produces a `webhook` binary in the current directory. To install it into `$(go env GOPATH)/bin` instead, run `go install .` from the same directory.
+
+> **Note:** `go install github.com/drsaluml/webhook@latest` does not work, because the module path in `go.mod` is still `github.com/adnanh/webhook`. Running `go install github.com/adnanh/webhook@latest` installs the upstream project, which does not include the fixes in this repository. Build from a clone as shown above.
+
 Release binaries for all supported platforms can be built with `make release` (Unix) and `make release-windows`.
 
-### Using package manager
+### Upstream packages and binaries
+The packages and binaries below are built from the upstream [adnanh/webhook](https://github.com/adnanh/webhook) project, not from this repository. They do not include the Go 1.27 update or the security fixes made here (see [Securing your hooks](#securing-your-hooks)).
+
 #### Snap store
 [![Get it from the Snap Store](https://snapcraft.io/static/images/badges/en/snap-store-white.svg)](https://snapcraft.io/webhook)
 
@@ -71,8 +72,8 @@ If you are using Debian linux ("stretch" or later), you can install webhook usin
 #### FreeBSD
 If you are using FreeBSD, you can install webhook using `pkg install webhook`.
 
-### Download prebuilt binaries
-Prebuilt binaries for different architectures are available at [GitHub Releases](https://github.com/adnanh/webhook/releases).
+#### Prebuilt binaries
+Upstream prebuilt binaries are available at [adnanh/webhook Releases](https://github.com/adnanh/webhook/releases). This repository does not publish releases yet; build from source instead.
 
 ## Configuration
 Next step is to define some hooks you want [webhook][w] to serve.
@@ -216,7 +217,7 @@ You can use one of the following Docker images, or create your own (please read 
 - [lwlook/webhook](https://hub.docker.com/r/lwlook/webhook) - This setup allows direct access to the Docker host, providing a streamlined and efficient way to manage webhooks.
 
 # Examples
-Check out [Hook examples page](docs/Hook-Examples.md) for more complex examples of hooks.
+Check out [Hook examples page](docs/Hook-Examples.md) for more complex examples of hooks, including a [deploy trigger called from a CI pipeline with `curl`](docs/Hook-Examples.md#deploy-trigger-from-a-ci-pipeline-token-header--curl).
 
 ### Guides featuring webhook
  - [Plex 2 Telegram](https://gitlab.com/-/snippets/1972594) by [@psyhomb](https://github.com/psyhomb)
@@ -264,7 +265,7 @@ Dependencies are vendored; after changing `go.mod`, run `go mod tidy && go mod v
 See the [webhook-contrib][wc] repository for a collection of tools and helpers related to [webhook][w] that have been contributed by the [webhook][w] community.
 
 ## Need help?
-Check out [existing issues](https://github.com/adnanh/webhook/issues) to see if someone else also had the same problem, or [open a new one](https://github.com/adnanh/webhook/issues/new).
+For problems with this repository, check its [existing issues](https://github.com/drsaluml/webhook/issues) or [open a new one](https://github.com/drsaluml/webhook/issues/new). For general questions about webhook, also see the [upstream issues](https://github.com/adnanh/webhook/issues).
 
 # Support active development
 
@@ -334,6 +335,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-[w]: https://github.com/adnanh/webhook
+[w]: https://github.com/drsaluml/webhook
 [wc]: https://github.com/adnanh/webhook-contrib
-[badge]: https://github.com/adnanh/webhook/workflows/build/badge.svg
+[badge]: https://github.com/drsaluml/webhook/actions/workflows/build.yml/badge.svg
