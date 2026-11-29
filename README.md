@@ -4,7 +4,7 @@
  
  [webhook][w] is a lightweight configurable tool written in Go, that allows you to easily create HTTP endpoints (hooks) on your server, which you can use to execute configured commands. You can also pass data from the HTTP request (such as headers, payload or query variables) to your commands. [webhook][w] also allows you to specify rules which have to be satisfied in order for the hook to be triggered.
 
-For example, if you're using Github or Bitbucket, you can use [webhook][w] to set up a hook that runs a redeploy script for your project on your staging server, whenever you push changes to the master branch of your project.
+For example, if you're using GitHub or Bitbucket, you can use [webhook][w] to set up a hook that runs a redeploy script for your project on your staging server, whenever you push changes to the master branch of your project.
 
 If you use Mattermost or Slack, you can set up an "Outgoing webhook integration" or "Slash command" to run various commands on your server, which can then report back directly to you or your channels using the "Incoming webhook integrations", or the appropriate response body.
 
@@ -12,8 +12,8 @@ If you use Mattermost or Slack, you can set up an "Outgoing webhook integration"
  1. receive the request,
  2. parse the headers, payload and query variables,
  3. check if the specified rules for the hook are satisfied,
- 3. and finally, pass the specified arguments to the specified command via
-    command line arguments or via environment variables.
+ 4. and finally, pass the specified arguments to the specified command via
+    command line arguments, environment variables or temporary files.
 
 Everything else is the responsibility of the command's author.
 
@@ -23,14 +23,40 @@ Everything else is the responsibility of the command's author.
 | Scriptable webhook gateway to safely run your custom builds, deploys, and proxy scripts on your servers.                                      | An event gateway to reliably ingest, verify, queue, transform, filter, inspect, monitor, and replay webhooks. |
  
 
+## Table of contents
+- [Getting started](#getting-started)
+  - [Installation](#installation)
+  - [Configuration](#configuration)
+  - [Quick test](#quick-test)
+- [Securing your hooks](#securing-your-hooks)
+- [Multipart form data](#multipart-form-data)
+- [Templates](#templates)
+- [Using HTTPS](#using-https)
+- [Running behind a reverse proxy](#running-behind-a-reverse-proxy)
+- [Running under `systemd`](#running-under-systemd)
+- [Docker](#interested-in-running-webhook-inside-of-a-docker-container)
+- [Examples](#examples)
+- [Documentation](#documentation)
+- [Development](#development)
+
 # Getting started
 ## Installation
 ### Building from source
-To get started, first make sure you've properly set up your [Go](http://golang.org/doc/install) 1.21 or newer environment and then run
+Make sure you have [Go](https://go.dev/doc/install) 1.26 or newer installed (Go 1.27 is recommended; the module pins the `go1.27.4` toolchain and the `go` command will download it automatically if needed).
+
+Install the latest version directly:
 ```bash
-$ go build github.com/adnanh/webhook
+go install github.com/adnanh/webhook@latest
 ```
-to build the latest version of the [webhook][w].
+
+Or build from a checkout of this repository:
+```bash
+git clone https://github.com/adnanh/webhook.git
+cd webhook
+go build
+```
+
+Release binaries for all supported platforms can be built with `make release` (Unix) and `make release-windows`.
 
 ### Using package manager
 #### Snap store
@@ -75,7 +101,7 @@ Our `hooks.json` file will now look like this:
 
 You can now run [webhook][w] using
 ```bash
-$ /path/to/webhook -hooks hooks.json -verbose
+/path/to/webhook -hooks hooks.json -verbose
 ```
 
 It will start up on default port 9000 and will provide you with one HTTP endpoint
@@ -87,10 +113,72 @@ Check [webhook parameters page](docs/Webhook-Parameters.md) to see how to overri
 
 By performing a simple HTTP GET or POST request to that endpoint, your specified redeploy script would be executed. Neat!
 
-However, hook defined like that could pose a security threat to your system, because anyone who knows your endpoint, can send a request and execute your command. To prevent that, you can use the `"trigger-rule"` property for your hook, to specify the exact circumstances under which the hook would be triggered. For example, you can use them to add a secret that you must supply as a parameter in order to successfully trigger the hook. Please check out the [Hook rules page](docs/Hook-Rules.md) for detailed list of available rules and their  usage.
+However, a hook defined like that could pose a security threat to your system, because anyone who knows your endpoint can send a request and execute your command. To prevent that, use the `"trigger-rule"` property to specify the exact circumstances under which the hook is triggered — see [Securing your hooks](#securing-your-hooks) below and the [Hook rules page](docs/Hook-Rules.md) for a detailed list of available rules and their usage.
 
-## Multipart Form Data
-[webhook][w] provides limited support the parsing of multipart form data.
+## Quick test
+With [webhook][w] running, trigger the hook from another terminal:
+```bash
+curl -i http://localhost:9000/hooks/redeploy-webhook
+```
+
+A request to `http://localhost:9000/` returns `OK` and can be used as a simple health check.
+
+# Securing your hooks
+Every hook runs a command on your server, so treat each endpoint as a remote-execution entry point.
+
+### Verify the sender with an HMAC signature
+Most webhook providers sign the request body with a shared secret. For example, GitHub sends an `X-Hub-Signature-256` header, which you can verify like this:
+```json
+[
+  {
+    "id": "redeploy-webhook",
+    "execute-command": "/var/scripts/redeploy.sh",
+    "command-working-directory": "/var/webhook",
+    "http-methods": ["POST"],
+    "trigger-rule": {
+      "and": [
+        {
+          "match": {
+            "type": "payload-hmac-sha256",
+            "secret": "{{ getenv "GITHUB_WEBHOOK_SECRET" | js }}",
+            "parameter": { "source": "header", "name": "X-Hub-Signature-256" }
+          }
+        },
+        {
+          "match": {
+            "type": "value",
+            "value": "refs/heads/main",
+            "parameter": { "source": "payload", "name": "ref" }
+          }
+        }
+      ]
+    }
+  }
+]
+```
+
+Start [webhook][w] with `-template` so the secret is read from the environment instead of being stored in the hooks file:
+```bash
+GITHUB_WEBHOOK_SECRET=change-me /path/to/webhook -hooks hooks.json -template
+```
+
+When running under systemd you can use the `credential` template function with `LoadCredential=` instead; see the [Templates page](docs/Templates.md).
+
+### Checklist
+- **Always use a `trigger-rule`.** Prefer `payload-hmac-sha256` or `payload-hmac-sha512` over a plain shared value; `payload-hmac-sha1` exists only for legacy providers.
+- **Restrict methods** with `http-methods` per hook or `-http-methods` globally.
+- **`ip-whitelist`** compares against the direct peer address. A bare IPv4 address matches only that host (`/32`) and a bare IPv6 address only that host (`/128`); use CIDR notation for ranges. Behind a reverse proxy, enforce IP restrictions in the proxy instead (see below).
+- **Limit request size.** Request bodies larger than `-max-request-body` (default 32 MiB) are rejected with `413 Request Entity Too Large`. Lower it if your hooks only receive small payloads.
+- **Don't run as root.** Use `-setuid`/`-setgid` to drop privileges after binding the port, or bind to a Unix socket with `-socket`.
+- **Use HTTPS** (`-secure`) or terminate TLS in a reverse proxy.
+- **Mind your logs.** `-verbose` logs command arguments, environment and output; `-debug` additionally dumps full requests, including headers and bodies. Avoid both in production if requests or commands carry secrets. Log files created with `-logfile` are not world-readable (`0640`).
+- **Treat request values as untrusted in your scripts.** Arguments are passed directly to the command (no shell is involved), but your script must still validate them — for example, a value starting with `-` may be interpreted as an option.
+- **Be careful with `include-command-output-in-response`** (and `-on-error`): command output is returned to whoever made the request.
+
+The HTTP server applies a 10 second header read timeout and a 120 second idle timeout to protect against slow-client attacks.
+
+# Multipart form data
+[webhook][w] provides limited support for parsing multipart form data.
 Multipart form data can contain two types of parts: values and files.
 All form _values_ are automatically added to the `payload` scope.
 Use the `parse-parameters-as-json` settings to parse a given value as JSON.
@@ -101,33 +189,33 @@ All files are ignored unless they match one of the following criteria:
 
 In either case, the given file part will be parsed as JSON and added to the `payload` map.
 
-## Templates
+# Templates
 [webhook][w] can parse the hooks configuration file as a Go template when given the `-template` [CLI parameter](docs/Webhook-Parameters.md). See the [Templates page](docs/Templates.md) for more details on template usage.
 
-## Using HTTPS
-[webhook][w] by default serves hooks using http. If you want [webhook][w] to serve secure content using https, you can use the `-secure` flag while starting [webhook][w]. Files containing a certificate and matching private key for the server must be provided using the `-cert /path/to/cert.pem` and `-key /path/to/key.pem` flags. If the certificate is signed by a certificate authority, the cert file should be the concatenation of the server's certificate followed by the CA's certificate.
+# Using HTTPS
+[webhook][w] by default serves hooks using HTTP. If you want [webhook][w] to serve secure content using HTTPS, you can use the `-secure` flag while starting [webhook][w]. Files containing a certificate and matching private key for the server must be provided using the `-cert /path/to/cert.pem` and `-key /path/to/key.pem` flags. If the certificate is signed by a certificate authority, the cert file should be the concatenation of the server's certificate followed by the CA's certificate.
 
-TLS version and cipher suite selection flags are available from the command line. To list available cipher suites, use the `-list-cipher-suites` flag.  The `-tls-min-version` flag can be used with `-list-cipher-suites`.
+TLS version and cipher suite selection flags are available from the command line. The minimum TLS version defaults to 1.2 (`-tls-min-version`). To list available cipher suites, use the `-list-cipher-suites` flag; it can be combined with `-tls-min-version`. Key exchange uses Go's defaults, which include X25519 and the post-quantum hybrid X25519MLKEM768.
 
-## Running behind a reverse proxy
-[webhook][w] may be run behind a "reverse proxy" - another web-facing server such as [Apache httpd](https://httpd.apache.org) or [Nginx](https://nginx.org) that accepts requests from clients and forwards them on to [webhook][h].  You can have [webhook][w] listen on a regular TCP port or on a Unix domain socket (with the `-socket` flag), then configure your proxy to send requests for a specific host name or sub-path over that port or socket to [webhook][w].
+# Running behind a reverse proxy
+[webhook][w] may be run behind a "reverse proxy" - another web-facing server such as [Apache httpd](https://httpd.apache.org) or [Nginx](https://nginx.org) that accepts requests from clients and forwards them on to [webhook][w].  You can have [webhook][w] listen on a regular TCP port or on a Unix domain socket (with the `-socket` flag), then configure your proxy to send requests for a specific host name or sub-path over that port or socket to [webhook][w].
 
 Note that when running in this mode the [`ip-whitelist`](docs/Hook-Rules.md#match-whitelisted-ip-range) trigger rule will not work as expected, since it will be checking the address of the _proxy_, not the _client_.  Client IP restrictions will need to be enforced within the proxy, before it decides whether to forward the request to [webhook][w].
 
-## CORS Headers
+## CORS headers
 If you want to set CORS headers, you can use the `-header name=value` flag while starting [webhook][w] to set the appropriate CORS headers that will be returned with each response.
 
-## Running under `systemd`
+# Running under `systemd`
 On platforms that use [systemd](https://systemd.io), [webhook][w] supports the _socket activation_ mechanism.  If [webhook][w] detects that it has been launched from a systemd-managed socket it will automatically use that instead of opening its own listening port.  See [the systemd page](docs/Systemd-Activation.md) for full details.
 
-## Interested in running webhook inside of a Docker container?
+# Interested in running webhook inside of a Docker container?
 You can use one of the following Docker images, or create your own (please read [this discussion](https://github.com/adnanh/webhook/issues/63)):
 - [almir/webhook](https://github.com/almir/docker-webhook)
 - [roxedus/webhook](https://github.com/Roxedus/docker-webhook)
 - [thecatlady/webhook](https://github.com/thecatlady/docker-webhook)
 - [lwlook/webhook](https://hub.docker.com/r/lwlook/webhook) - This setup allows direct access to the Docker host, providing a streamlined and efficient way to manage webhooks.
 
-## Examples
+# Examples
 Check out [Hook examples page](docs/Hook-Examples.md) for more complex examples of hooks.
 
 ### Guides featuring webhook
@@ -152,8 +240,28 @@ Check out [Hook examples page](docs/Hook-Examples.md) for more complex examples 
  - ...
  - Want to add your own? Open an Issue or create a PR :-)
  
-## Community Contributions
-See the [webhook-contrib][wc] repository for a collections of tools and helpers related to [webhook][w] that have been contributed by the [webhook][w] community.
+# Documentation
+| Page | Contents |
+| --- | --- |
+| [Hook definition](docs/Hook-Definition.md) | All properties a hook can contain |
+| [Hook rules](docs/Hook-Rules.md) | `and` / `or` / `not` / `match` trigger rules, HMAC and IP checks |
+| [Referencing request values](docs/Referencing-Request-Values.md) | Using headers, query, payload and request values as arguments |
+| [Templates](docs/Templates.md) | `-template` mode, `getenv`, `cat` and `credential` functions |
+| [Webhook parameters](docs/Webhook-Parameters.md) | All command-line flags |
+| [Systemd activation](docs/Systemd-Activation.md) | Socket activation under systemd |
+| [Hook examples](docs/Hook-Examples.md) | Ready-made configurations for common providers |
+
+# Development
+```bash
+go test ./...        # run the test suite
+go test -race ./...  # run tests with the race detector
+go vet ./...
+```
+
+Dependencies are vendored; after changing `go.mod`, run `go mod tidy && go mod vendor`. CI runs the tests on Go 1.26 and 1.27 across Linux, Windows and macOS, plus the race detector and [`govulncheck`](https://go.dev/doc/tutorial/govulncheck) on Linux. See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+## Community contributions
+See the [webhook-contrib][wc] repository for a collection of tools and helpers related to [webhook][w] that have been contributed by the [webhook][w] community.
 
 ## Need help?
 Check out [existing issues](https://github.com/adnanh/webhook/issues) to see if someone else also had the same problem, or [open a new one](https://github.com/adnanh/webhook/issues/new).
@@ -186,7 +294,7 @@ Support this project by becoming a sponsor. Your logo will show up here with a l
 ## By contributing
 
 This project exists thanks to all the people who contribute. [Contribute!](CONTRIBUTING.md).
-<a href="graphs/contributors"><img src="https://opencollective.com/webhook/contributors.svg?width=890" /></a>
+<a href="https://github.com/adnanh/webhook/graphs/contributors"><img src="https://opencollective.com/webhook/contributors.svg?width=890" /></a>
 
 ## By giving money
 

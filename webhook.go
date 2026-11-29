@@ -3,9 +3,10 @@ package main
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/adnanh/webhook/internal/hook"
@@ -50,10 +52,14 @@ var (
 	maxMultipartMem    = flag.Int64("max-multipart-mem", 1<<20, "maximum memory in bytes for parsing multipart form data before disk caching")
 	httpMethods        = flag.String("http-methods", "", `set default allowed HTTP methods (ie. "POST"); separate methods with comma`)
 	pidPath            = flag.String("pidfile", "", "create PID file at the given path")
+	maxRequestBody     = flag.Int64("max-request-body", 32<<20, "maximum size in bytes of a request body; larger requests are rejected with 413 (0 means no limit)")
 
 	responseHeaders hook.ResponseHeaders
 	hooksFiles      hook.HooksFiles
 
+	// hooksMu guards loadedHooksFromFiles and hooksFiles, which are read by
+	// HTTP handlers and modified by the file watcher and signal handlers.
+	hooksMu              sync.RWMutex
 	loadedHooksFromFiles = make(map[string]hook.Hooks)
 
 	watcher *fsnotify.Watcher
@@ -66,6 +72,14 @@ var (
 )
 
 func matchLoadedHook(id string) *hook.Hook {
+	hooksMu.RLock()
+	defer hooksMu.RUnlock()
+
+	return matchLoadedHookLocked(id)
+}
+
+// matchLoadedHookLocked must be called with hooksMu held.
+func matchLoadedHookLocked(id string) *hook.Hook {
 	for _, hooks := range loadedHooksFromFiles {
 		if hook := hooks.Match(id); hook != nil {
 			return hook
@@ -76,6 +90,14 @@ func matchLoadedHook(id string) *hook.Hook {
 }
 
 func lenLoadedHooks() int {
+	hooksMu.RLock()
+	defer hooksMu.RUnlock()
+
+	return lenLoadedHooksLocked()
+}
+
+// lenLoadedHooksLocked must be called with hooksMu held.
+func lenLoadedHooksLocked() int {
 	sum := 0
 	for _, hooks := range loadedHooksFromFiles {
 		sum += len(hooks)
@@ -151,7 +173,9 @@ func main() {
 	}
 
 	if *logPath != "" {
-		file, err := os.OpenFile(*logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o666)
+		// Logs can contain request data and command output, so do not
+		// make the file world-readable.
+		file, err := os.OpenFile(*logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
 		if err != nil {
 			logQueue = append(logQueue, fmt.Sprintf("error opening log file %q: %v", *logPath, err))
 			// we'll bail out below
@@ -172,7 +196,7 @@ func main() {
 	}
 
 	if !*verbose {
-		log.SetOutput(ioutil.Discard)
+		log.SetOutput(io.Discard)
 	}
 
 	// Create pidfile
@@ -199,6 +223,7 @@ func main() {
 	setupSignals()
 
 	// load and parse hooks
+	hooksMu.Lock()
 	for _, hooksFilePath := range hooksFiles {
 		log.Printf("attempting to load hooks from %s\n", hooksFilePath)
 
@@ -212,7 +237,7 @@ func main() {
 			log.Printf("found %d hook(s) in file\n", len(newHooks))
 
 			for _, hook := range newHooks {
-				if matchLoadedHook(hook.ID) != nil {
+				if matchLoadedHookLocked(hook.ID) != nil {
 					log.Fatalf("error: hook with the id %s has already been loaded!\nplease check your hooks file for duplicate hooks ids!\n", hook.ID)
 				}
 				log.Printf("\tloaded: %s\n", hook.ID)
@@ -230,8 +255,11 @@ func main() {
 	}
 
 	hooksFiles = newHooksFiles
+	watchedFiles := append([]string(nil), hooksFiles...)
+	numLoadedHooks := lenLoadedHooksLocked()
+	hooksMu.Unlock()
 
-	if !*verbose && !*noPanic && lenLoadedHooks() == 0 {
+	if !*verbose && !*noPanic && numLoadedHooks == 0 {
 		log.SetOutput(os.Stdout)
 		log.Fatalln("couldn't load any hooks from file!\naborting webhook execution since the -verbose flag is set to false.\nIf, for some reason, you want webhook to start without the hooks, either use -verbose flag, or -nopanic")
 	}
@@ -245,7 +273,7 @@ func main() {
 		}
 		defer watcher.Close()
 
-		for _, hooksFilePath := range hooksFiles {
+		for _, hooksFilePath := range watchedFiles {
 			// set up file watcher
 			log.Printf("setting up file watcher for %s\n", hooksFilePath)
 
@@ -290,6 +318,11 @@ func main() {
 	// Create common HTTP server settings
 	svr := &http.Server{
 		Handler: r,
+		// Protect against slow-header (Slowloris) attacks. WriteTimeout is
+		// intentionally not set because hooks that capture command output
+		// may legitimately take a long time to respond.
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	// Serve HTTP
@@ -301,11 +334,11 @@ func main() {
 	}
 
 	// Server HTTPS
+	// CurvePreferences is left unset so that Go's defaults are used, which
+	// include X25519 and the post-quantum X25519MLKEM768 key exchange.
 	svr.TLSConfig = &tls.Config{
-		CipherSuites:             getTLSCipherSuites(*tlsCipherSuites),
-		CurvePreferences:         []tls.CurveID{tls.CurveP521, tls.CurveP384, tls.CurveP256},
-		MinVersion:               getTLSMinVersion(*tlsMinVersion),
-		PreferServerCipherSuites: true,
+		CipherSuites: getTLSCipherSuites(*tlsCipherSuites),
+		MinVersion:   getTLSMinVersion(*tlsMinVersion),
 	}
 	svr.TLSNextProto = make(map[string]func(*http.Server, *tls.Conn, http.Handler)) // disable http/2
 
@@ -378,9 +411,21 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 
 	isMultipart := strings.HasPrefix(req.ContentType, "multipart/form-data;")
 
+	if *maxRequestBody > 0 {
+		if r.ContentLength > *maxRequestBody {
+			writeRequestTooLarge(w, req.ID)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, *maxRequestBody)
+	}
+
 	if !isMultipart {
-		req.Body, err = ioutil.ReadAll(r.Body)
+		req.Body, err = io.ReadAll(r.Body)
 		if err != nil {
+			if bodyTooLarge(r, err) {
+				writeRequestTooLarge(w, req.ID)
+				return
+			}
 			log.Printf("[%s] error reading the request body: %+v\n", req.ID, err)
 		}
 	}
@@ -410,6 +455,11 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 	case isMultipart:
 		err = r.ParseMultipartForm(*maxMultipartMem)
 		if err != nil {
+			if bodyTooLarge(r, err) {
+				writeRequestTooLarge(w, req.ID)
+				return
+			}
+
 			msg := fmt.Sprintf("[%s] error parsing multipart form: %+v\n", req.ID, err)
 			log.Println(msg)
 			w.WriteHeader(http.StatusInternalServerError)
@@ -608,7 +658,7 @@ func handleHook(h *hook.Hook, r *hook.Request) (string, error) {
 	}
 
 	for i := range files {
-		tmpfile, err := ioutil.TempFile(h.CommandWorkingDirectory, files[i].EnvName)
+		tmpfile, err := os.CreateTemp(h.CommandWorkingDirectory, files[i].EnvName)
 		if err != nil {
 			log.Printf("[%s] error creating temp file [%s]", r.ID, err)
 			continue
@@ -654,6 +704,29 @@ func handleHook(h *hook.Hook, r *hook.Request) (string, error) {
 	return string(out), err
 }
 
+// bodyTooLarge reports whether err (or the state of the request body) shows
+// that the body exceeded the -max-request-body limit. Parsers such as
+// mime/multipart may hide the *http.MaxBytesError behind their own error when
+// the limit cuts the input short, so the body is probed once more: a
+// MaxBytesReader keeps returning its error after the limit was hit.
+func bodyTooLarge(r *http.Request, err error) bool {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		return true
+	}
+	if *maxRequestBody <= 0 {
+		return false
+	}
+	_, probeErr := r.Body.Read(make([]byte, 1))
+	return errors.As(probeErr, &maxBytesErr)
+}
+
+func writeRequestTooLarge(w http.ResponseWriter, rid string) {
+	log.Printf("[%s] request body exceeds the limit of %d bytes\n", rid, *maxRequestBody)
+	w.WriteHeader(http.StatusRequestEntityTooLarge)
+	fmt.Fprint(w, "Request body too large.")
+}
+
 func writeHttpResponseCode(w http.ResponseWriter, rid, hookId string, responseCode int) {
 	// Check if the given return code is supported by the http package
 	// by testing if there is a StatusText for this code.
@@ -675,6 +748,9 @@ func reloadHooks(hooksFilePath string) {
 	if err != nil {
 		log.Printf("couldn't load hooks from file! %+v\n", err)
 	} else {
+		hooksMu.Lock()
+		defer hooksMu.Unlock()
+
 		seenHooksIds := make(map[string]bool)
 
 		log.Printf("found %d hook(s) in file\n", len(hooksInFile))
@@ -689,7 +765,7 @@ func reloadHooks(hooksFilePath string) {
 				}
 			}
 
-			if (matchLoadedHook(hook.ID) != nil && !wasHookIDAlreadyLoaded) || seenHooksIds[hook.ID] {
+			if (matchLoadedHookLocked(hook.ID) != nil && !wasHookIDAlreadyLoaded) || seenHooksIds[hook.ID] {
 				log.Printf("error: hook with the id %s has already been loaded!\nplease check your hooks file for duplicate hooks ids!", hook.ID)
 				log.Println("reverting hooks back to the previous configuration")
 				return
@@ -704,12 +780,19 @@ func reloadHooks(hooksFilePath string) {
 }
 
 func reloadAllHooks() {
-	for _, hooksFilePath := range hooksFiles {
+	hooksMu.RLock()
+	files := append([]string(nil), hooksFiles...)
+	hooksMu.RUnlock()
+
+	for _, hooksFilePath := range files {
 		reloadHooks(hooksFilePath)
 	}
 }
 
 func removeHooks(hooksFilePath string) {
+	hooksMu.Lock()
+	defer hooksMu.Unlock()
+
 	for _, hook := range loadedHooksFromFiles[hooksFilePath] {
 		log.Printf("\tremoving: %s\n", hook.ID)
 	}
@@ -729,7 +812,7 @@ func removeHooks(hooksFilePath string) {
 
 	log.Printf("removed %d hook(s) that were loaded from file %s\n", removedHooksCount, hooksFilePath)
 
-	if !*verbose && !*noPanic && lenLoadedHooks() == 0 {
+	if !*verbose && !*noPanic && lenLoadedHooksLocked() == 0 {
 		log.SetOutput(os.Stdout)
 		log.Fatalln("couldn't load any hooks from file!\naborting webhook execution since the -verbose flag is set to false.\nIf, for some reason, you want webhook to run without the hooks, either use -verbose flag, or -nopanic")
 	}

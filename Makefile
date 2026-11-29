@@ -36,8 +36,8 @@ release-windows: clean deps ## Generate release for windows
 test: deps ## Execute tests
 	go test ./...
 
-deps: ## Install dependencies using go get
-	go get -d -v -t ./...
+deps: ## Download module dependencies
+	go mod download
 
 clean: ## Remove building artifacts
 	rm -rf build

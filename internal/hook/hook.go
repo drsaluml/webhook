@@ -300,7 +300,14 @@ func CheckIPWhitelist(remoteAddr, ipRange string) (bool, error) {
 		// Extract IP range in CIDR form.  If a single IP address is provided, turn it into CIDR form.
 
 		if !strings.Contains(r, "/") {
-			r = r + "/32"
+			// A bare address must match exactly one host: /32 for IPv4 and
+			// /128 for IPv6. Appending /32 to an IPv6 address would allow
+			// an entire /32 network.
+			if ip := net.ParseIP(r); ip != nil && ip.To4() == nil {
+				r = r + "/128"
+			} else {
+				r = r + "/32"
+			}
 		}
 
 		_, cidr, err := net.ParseCIDR(r)
@@ -711,10 +718,13 @@ func (h *Hook) ExtractCommandArgumentsForFile(r *Request) ([]FileParameter, []er
 			continue
 		}
 
-		if h.PassFileToCommand[i].EnvName == "" {
+		// Use a local variable: the Hook is shared between concurrent
+		// requests, so it must not be modified here.
+		envName := h.PassFileToCommand[i].EnvName
+		if envName == "" {
 			// if no environment-variable name is set, fall-back on the name
-			log.Printf("no ENVVAR name specified, falling back to [%s]", EnvNamespace+strings.ToUpper(h.PassFileToCommand[i].Name))
-			h.PassFileToCommand[i].EnvName = EnvNamespace + strings.ToUpper(h.PassFileToCommand[i].Name)
+			envName = EnvNamespace + strings.ToUpper(h.PassFileToCommand[i].Name)
+			log.Printf("no ENVVAR name specified, falling back to [%s]", envName)
 		}
 
 		var fileContent []byte
@@ -722,13 +732,15 @@ func (h *Hook) ExtractCommandArgumentsForFile(r *Request) ([]FileParameter, []er
 			dec, err := base64.StdEncoding.DecodeString(arg)
 			if err != nil {
 				log.Printf("error decoding string [%s]", err)
+				errors = append(errors, &ArgumentError{h.PassFileToCommand[i]})
+				continue
 			}
-			fileContent = []byte(dec)
+			fileContent = dec
 		} else {
 			fileContent = []byte(arg)
 		}
 
-		args = append(args, FileParameter{EnvName: h.PassFileToCommand[i].EnvName, Data: fileContent})
+		args = append(args, FileParameter{EnvName: envName, Data: fileContent})
 	}
 
 	if len(errors) > 0 {
