@@ -25,6 +25,8 @@ Usage of webhook:
         send log output to a file; implicitly enables verbose logging
   -max-multipart-mem int
         maximum memory in bytes for parsing multipart form data before disk caching (default 1048576)
+  -max-request-body int
+        maximum size in bytes of a request body; larger requests are rejected with 413 (0 means no limit) (default 33554432)
   -nopanic
         do not panic if hooks cannot be loaded when webhook is not running in verbose mode
   -pidfile string

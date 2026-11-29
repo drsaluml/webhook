@@ -205,6 +205,10 @@ var checkIPWhitelistTests = []struct {
 	{" [2001:db8:1:2::1:1234] ", "  2001:db8:1::/48 ", true, true},
 	{" [2001:db8:1:2::1:1234] ", "  2001:db8:1::/48 2001:db8:1::/64", true, true},
 	{" [2001:db8:1:2::1:1234] ", "  2001:db8:1::/64 ", false, true},
+	// A bare IPv6 address must only match that single host (/128), not a /32.
+	{"[2001:db8::1]:1234", "2001:db8::1", true, true},
+	{"[2001:db8:ffff::99]:1234", "2001:db8::1", false, true},
+	{"[2001:db8::2]:1234", "2001:db8::1", false, true},
 }
 
 func TestCheckIPWhitelist(t *testing.T) {
