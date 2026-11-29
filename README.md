@@ -217,7 +217,7 @@ You can use one of the following Docker images, or create your own (please read 
 - [lwlook/webhook](https://hub.docker.com/r/lwlook/webhook) - This setup allows direct access to the Docker host, providing a streamlined and efficient way to manage webhooks.
 
 # Examples
-Check out [Hook examples page](docs/Hook-Examples.md) for more complex examples of hooks.
+Check out [Hook examples page](docs/Hook-Examples.md) for more complex examples of hooks, including a [deploy trigger called from a CI pipeline with `curl`](docs/Hook-Examples.md#deploy-trigger-from-a-ci-pipeline-token-header--curl).
 
 ### Guides featuring webhook
  - [Plex 2 Telegram](https://gitlab.com/-/snippets/1972594) by [@psyhomb](https://github.com/psyhomb)
