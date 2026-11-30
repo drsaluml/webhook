@@ -1,0 +1,105 @@
+# Build the Docker image and push it to Google Container Registry (gcr.io).
+#
+# Runs on pushes to master, on version tags (v*), and manually from the
+# Actions tab. Requires, in Settings → Secrets and variables → Actions:
+#   - variable GCP_PROJECT_ID : the GCP project ID
+#   - secret   GCP_SA_KEY     : JSON key of a service account that has the
+#                               "Artifact Registry Writer" role on the
+#                               gcr.io repository
+#
+# Image tags pushed:
+#   gcr.io/<project>/webhook:<short-sha>   always
+#   gcr.io/<project>/webhook:latest        on master
+#   gcr.io/<project>/webhook:<tag>         on a v* tag
+name: docker-gcr
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-gcr-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check configuration
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+        run: |
+          missing=0
+          if [ -z "$PROJECT_ID" ]; then
+            echo "::error::Repository variable GCP_PROJECT_ID is not set"
+            missing=1
+          fi
+          if [ -z "$GCP_SA_KEY" ]; then
+            echo "::error::Repository secret GCP_SA_KEY is not set"
+            missing=1
+          fi
+          exit "$missing"
+
+      - name: Compute image tags
+        id: tags
+        run: |
+          image="gcr.io/${PROJECT_ID}/webhook"
+          tags="${image}:${GITHUB_SHA::7}"
+          if [ "$GITHUB_REF" = "refs/heads/master" ]; then
+            tags="$tags ${image}:latest"
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            # Only allow characters that are valid in a Docker tag.
+            if ! printf '%s' "$GITHUB_REF_NAME" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'; then
+              echo "::error::Git tag '$GITHUB_REF_NAME' is not a valid Docker tag"
+              exit 1
+            fi
+            tags="$tags ${image}:${GITHUB_REF_NAME}"
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+          echo "Image tags: $tags"
+
+      - name: Build image
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          args=""
+          for t in $TAGS; do args="$args --tag $t"; done
+          # mirror.gcr.io avoids Docker Hub pull rate limits.
+          docker build \
+            --build-arg GO_IMAGE=mirror.gcr.io/library/golang:1.27.4-alpine \
+            --build-arg RUNTIME_IMAGE=mirror.gcr.io/library/alpine:3.24 \
+            $args .
+
+      - name: Smoke test
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: docker run --rm "${TAGS%% *}" -version
+
+      - name: Log in to gcr.io
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+        run: printf '%s' "$GCP_SA_KEY" | docker login -u _json_key --password-stdin https://gcr.io
+
+      - name: Push image
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          for t in $TAGS; do docker push "$t"; done
+          {
+            echo "### Pushed images"
+            for t in $TAGS; do echo "- \`$t\`"; done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Log out
+        if: always()
+        run: docker logout https://gcr.io || true
