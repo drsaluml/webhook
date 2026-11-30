@@ -210,7 +210,7 @@ If you want to set CORS headers, you can use the `-header name=value` flag while
 On platforms that use [systemd](https://systemd.io), [webhook][w] supports the _socket activation_ mechanism.  If [webhook][w] detects that it has been launched from a systemd-managed socket it will automatically use that instead of opening its own listening port.  See [the systemd page](docs/Systemd-Activation.md) for full details.
 
 # Docker
-This repository includes a `Dockerfile`, a Cloud Build config that pushes the image to Google Container Registry, and a Docker Compose setup.
+This repository includes a `Dockerfile`, a Cloud Build config and a GitHub Actions workflow that push the image to Google Container Registry, and a Docker Compose setup.
 
 ## The image
 `Dockerfile` builds a static binary from the vendored sources and packages it on Alpine:
@@ -260,6 +260,37 @@ gcloud artifacts repositories create gcr.io --repository-format=docker --locatio
 ```
 
 To push to a regional Artifact Registry repository instead, override `_IMAGE`, for example `--substitutions=_IMAGE=asia-southeast1-docker.pkg.dev/PROJECT/REPO/webhook,_TAG=...`.
+
+## Build and push to GCR with GitHub Actions
+`.github/workflows/docker-gcr.yml` builds the image and pushes it to `gcr.io/<project>/webhook`. It runs on every push to `master`, on version tags (`v*`), and manually from the Actions tab (**Run workflow**).
+
+The workflow pushes these tags:
+
+| Tag | When |
+| --- | --- |
+| `:<short-sha>` | every run |
+| `:latest` | pushes to `master` |
+| `:<git tag>` | version tags (`v*`) |
+
+One-time setup:
+1. Create a service account that can push images, and download a key for it:
+   ```bash
+   PROJECT_ID=your-project-id
+   gcloud iam service-accounts create github-gcr --project "$PROJECT_ID"
+   gcloud artifacts repositories add-iam-policy-binding gcr.io --location=us --project "$PROJECT_ID" \
+     --member="serviceAccount:github-gcr@${PROJECT_ID}.iam.gserviceaccount.com" \
+     --role=roles/artifactregistry.writer
+   gcloud iam service-accounts keys create key.json \
+     --iam-account="github-gcr@${PROJECT_ID}.iam.gserviceaccount.com"
+   ```
+2. In the GitHub repository, open **Settings → Secrets and variables → Actions** and add:
+   - the variable `GCP_PROJECT_ID`, set to your project ID
+   - the secret `GCP_SA_KEY`, set to the whole contents of `key.json`
+3. Delete `key.json` from your machine.
+
+If either value is missing, the workflow stops early and its error names the missing setting.
+
+The service account can only write to the `gcr.io` repository. Even so, a downloaded key does not expire, so rotate it periodically. For key-less authentication, switch to Workload Identity Federation with `google-github-actions/auth`.
 
 ## Docker Compose
 `docker-compose.yml` runs the image with the files in `docker/`:
