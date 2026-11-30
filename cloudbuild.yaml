@@ -1,0 +1,52 @@
+# Build the webhook image and push it to Google Container Registry (gcr.io).
+#
+# From a Cloud Build trigger, the image is tagged with the commit's short SHA.
+# For a manual build, pass the tag yourself:
+#   gcloud builds submit --config cloudbuild.yaml \
+#     --substitutions=_TAG="$(git rev-parse --short HEAD)" .
+#
+# gcr.io is served by Artifact Registry. If the project has no gcr.io
+# repository yet, create one once:
+#   gcloud artifacts repositories create gcr.io --repository-format=docker \
+#     --location=us --project="$PROJECT_ID"
+# or push to an Artifact Registry repository instead by overriding _IMAGE, e.g.
+#   --substitutions=_IMAGE=asia-southeast1-docker.pkg.dev/PROJECT/REPO/webhook
+
+substitutions:
+  _IMAGE: gcr.io/${PROJECT_ID}/webhook
+  _TAG: ${SHORT_SHA}
+  # Docker Hub rate-limits anonymous pulls; mirror.gcr.io avoids that in Cloud Build.
+  _GO_IMAGE: mirror.gcr.io/library/golang:1.27.4-alpine
+  _RUNTIME_IMAGE: mirror.gcr.io/library/alpine:3.24
+
+options:
+  dynamicSubstitutions: true
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  - id: test
+    name: ${_GO_IMAGE}
+    entrypoint: sh
+    env: ["GOTOOLCHAIN=local", "GOFLAGS=-mod=vendor"]
+    args: ["-c", "go vet ./... && go test ./..."]
+
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - --build-arg=GO_IMAGE=${_GO_IMAGE}
+      - --build-arg=RUNTIME_IMAGE=${_RUNTIME_IMAGE}
+      - --tag=${_IMAGE}:${_TAG}
+      - --tag=${_IMAGE}:latest
+      - .
+
+  # Record the tag that was built, so later steps (for example a deploy
+  # trigger, see docs/Hook-Examples.md) can use it.
+  - id: tag
+    name: gcr.io/cloud-builders/docker
+    entrypoint: sh
+    args: ["-c", "echo ${_TAG} > /workspace/tag"]
+
+images:
+  - ${_IMAGE}:${_TAG}
+  - ${_IMAGE}:latest

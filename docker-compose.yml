@@ -1,0 +1,39 @@
+# Run webhook with Docker Compose.
+#
+#   cp .env.example .env        # then set WEBHOOK_TOKEN (and WEBHOOK_IMAGE)
+#   docker compose up -d        # uses WEBHOOK_IMAGE, or builds it locally
+#
+# Reload hooks after editing docker/hooks.json.tmpl:
+#   docker compose kill -s HUP webhook
+
+services:
+  webhook:
+    image: ${WEBHOOK_IMAGE:-webhook:local}
+    build:
+      context: .
+      args:
+        # Override to use a registry mirror, e.g. mirror.gcr.io/library/golang:1.27.4-alpine
+        GO_IMAGE: ${GO_IMAGE:-golang:1.27.4-alpine}
+        RUNTIME_IMAGE: ${RUNTIME_IMAGE:-alpine:3.24}
+    command: ["-hooks", "/etc/webhook/hooks.json.tmpl", "-template", "-verbose"]
+    environment:
+      # Read by hooks.json.tmpl through the getenv template function.
+      WEBHOOK_TOKEN: ${WEBHOOK_TOKEN:?set WEBHOOK_TOKEN in .env}
+      TZ: ${TZ:-UTC}
+    ports:
+      - "${WEBHOOK_BIND:-0.0.0.0}:${WEBHOOK_PORT:-9000}:9000"
+    volumes:
+      # Mount the directory, not single files, so edits are seen after a reload.
+      - ./docker:/etc/webhook:ro
+    # Hardening: the container only needs to run your hook scripts.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

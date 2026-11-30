@@ -1,0 +1,34 @@
+[
+  {
+    "id": "deploy",
+    "execute-command": "/etc/webhook/scripts/deploy.sh",
+    "command-working-directory": "/etc/webhook/scripts",
+    "http-methods": ["POST"],
+    "include-command-output-in-response": true,
+    "trigger-rule-mismatch-http-response-code": 403,
+    "pass-arguments-to-command": [
+      { "source": "header", "name": "X-Deploy-Sha" }
+    ],
+    "pass-environment-to-command": [
+      { "source": "header", "name": "X-Deploy-Sha", "envname": "DEPLOY_SHA" }
+    ],
+    "trigger-rule": {
+      "and": [
+        {
+          "match": {
+            "type": "value",
+            "value": "{{ getenv "WEBHOOK_TOKEN" | js }}",
+            "parameter": { "source": "header", "name": "X-Webhook-Token" }
+          }
+        },
+        {
+          "match": {
+            "type": "regex",
+            "regex": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+            "parameter": { "source": "header", "name": "X-Deploy-Sha" }
+          }
+        }
+      ]
+    }
+  }
+]

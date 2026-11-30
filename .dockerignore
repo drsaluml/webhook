@@ -1,0 +1,14 @@
+.git
+.github
+.dockerignore
+Dockerfile
+docker-compose.yml
+cloudbuild.yaml
+docker/
+docs/
+images/
+build/
+webhook
+*.md
+.env
+.env.*
