@@ -34,7 +34,7 @@ Everything else is the responsibility of the command's author.
 - [Using HTTPS](#using-https)
 - [Running behind a reverse proxy](#running-behind-a-reverse-proxy)
 - [Running under `systemd`](#running-under-systemd)
-- [Docker](#interested-in-running-webhook-inside-of-a-docker-container)
+- [Docker](#docker)
 - [Examples](#examples)
 - [Documentation](#documentation)
 - [Development](#development)
@@ -209,8 +209,92 @@ If you want to set CORS headers, you can use the `-header name=value` flag while
 # Running under `systemd`
 On platforms that use [systemd](https://systemd.io), [webhook][w] supports the _socket activation_ mechanism.  If [webhook][w] detects that it has been launched from a systemd-managed socket it will automatically use that instead of opening its own listening port.  See [the systemd page](docs/Systemd-Activation.md) for full details.
 
-# Interested in running webhook inside of a Docker container?
-You can use one of the following Docker images, or create your own (please read [this discussion](https://github.com/adnanh/webhook/issues/63)):
+# Docker
+This repository includes a `Dockerfile`, a Cloud Build config that pushes the image to Google Container Registry, and a Docker Compose setup.
+
+## The image
+`Dockerfile` builds a static binary from the vendored sources and packages it on Alpine:
+- **Size and user:** the image is about 30 MB and runs as an unprivileged user (`uid 10001`).
+- **Port and health check:** it exposes port 9000 and has a `HEALTHCHECK` on `/`.
+- **No packages installed:** CA certificates come with Alpine, and the time zone database is embedded in the binary, so `TZ` works without extra files.
+- **Default command:** `-hooks /etc/webhook/hooks.json -verbose`.
+- **Tools for your scripts:** the base has a shell and BusyBox (`sh`, `wget`, `flock`, ...). If your scripts need more, extend the image:
+
+```dockerfile
+FROM gcr.io/YOUR_PROJECT_ID/webhook:latest
+USER root
+RUN apk add --no-cache git curl
+USER webhook
+```
+
+Build it locally:
+```bash
+docker build -t webhook:local .
+```
+
+The base images are build arguments. If Docker Hub rate-limits your pulls, point them at a mirror:
+```bash
+docker build \
+  --build-arg GO_IMAGE=mirror.gcr.io/library/golang:1.27.4-alpine \
+  --build-arg RUNTIME_IMAGE=mirror.gcr.io/library/alpine:3.24 \
+  -t webhook:local .
+```
+
+## Build and push to GCR with Cloud Build
+`cloudbuild.yaml` builds the image in three steps:
+1. Runs `go vet` and the tests.
+2. Builds the image and tags it as `gcr.io/$PROJECT_ID/webhook:<tag>` and `:latest`.
+3. Writes the tag to `/workspace/tag`.
+
+When the build finishes, Cloud Build pushes both tags.
+
+A Cloud Build trigger tags the image with the commit's short SHA. For a manual build, pass the tag yourself:
+```bash
+gcloud builds submit --config cloudbuild.yaml \
+  --substitutions=_TAG="$(git rev-parse --short HEAD)" .
+```
+
+`gcr.io` is now served by Artifact Registry. If your project has no `gcr.io` repository yet, create one once:
+```bash
+gcloud artifacts repositories create gcr.io --repository-format=docker --location=us
+```
+
+To push to a regional Artifact Registry repository instead, override `_IMAGE`, for example `--substitutions=_IMAGE=asia-southeast1-docker.pkg.dev/PROJECT/REPO/webhook,_TAG=...`.
+
+## Docker Compose
+`docker-compose.yml` runs the image with the files in `docker/`:
+- `docker/hooks.json.tmpl` is a `deploy` hook protected by a token. It is the [CI deploy-trigger example](docs/Hook-Examples.md#deploy-trigger-from-a-ci-pipeline-token-header--curl).
+- `docker/scripts/deploy.sh` is the script that hook runs. Replace its body with your own deployment commands.
+
+```bash
+cp .env.example .env    # set WEBHOOK_TOKEN, and WEBHOOK_IMAGE to use the GCR image
+docker compose up -d    # without WEBHOOK_IMAGE, the image is built locally
+```
+
+Test it:
+```bash
+curl --fail -X POST http://localhost:9000/hooks/deploy \
+  -H "X-Webhook-Token: $WEBHOOK_TOKEN" \
+  -H "X-Deploy-Sha: abc1234"
+```
+
+The `docker/` directory is mounted read-only at `/etc/webhook`. After you edit the hooks file, reload it without restarting:
+```bash
+docker compose kill -s HUP webhook
+```
+
+The service is hardened as follows:
+- `read_only` root filesystem, with a `tmpfs` on `/tmp`
+- all capabilities dropped (`cap_drop: ALL`)
+- `no-new-privileges`
+- log rotation
+
+To publish only on localhost, for example behind a reverse proxy, set `WEBHOOK_BIND=127.0.0.1` in `.env`.
+
+> **Deploying other containers from a hook:** if `deploy.sh` needs to run `docker` commands on the host, the container needs the Docker socket and a Docker CLI. Mounting `/var/run/docker.sock` gives that container, and anyone who can trigger the hook, root-equivalent control of the host. Only do this with a strong trigger rule, preferably HMAC, and consider running webhook directly on the host instead.
+
+## Community images
+Other Docker images built from the upstream project (please also read [this discussion](https://github.com/adnanh/webhook/issues/63)):
 - [almir/webhook](https://github.com/almir/docker-webhook)
 - [roxedus/webhook](https://github.com/Roxedus/docker-webhook)
 - [thecatlady/webhook](https://github.com/thecatlady/docker-webhook)
